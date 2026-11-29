@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -43,6 +44,16 @@ class Page : public ObjectOf<ObjectType::Page> {
 public:
     bool canGoBack = false;
     bool canGoForward = false;
+    bool isSuspended = false;
+    bool isControlledByAutomation = false;
+    bool mediaCaptureEnabled = true;
+    bool isContentEditable = false;
+    bool selectionIsRange = false;
+    bool isPlayingAudio = false;
+    Retained<Frame> mainFrame;
+    float intrinsicBackingScaleFactor = 1.0f;
+    std::optional<float> customBackingScaleFactor;
+    double pageScaleFactor = 1.0;
     bool navigatedBack = false;
     bool navigatedForward = false;
     Retained<Object> currentBackForwardListItem;
@@ -127,6 +138,11 @@ public:
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
     std::unordered_set<std::string> veryPrevalentResourceHosts;
 };
+inline Page* MutablePage(const void* pageRef, const char* function) {
+    auto* page = Cast<Page>(pageRef, function);
+    if (page->isSuspended) throw std::logic_error(std::string(function) + ": WKPageRef API called on a suspended page");
+    return page;
+}
 class ContentRuleList : public ObjectOf<ObjectType::ContentRuleList> {};
 
 inline std::optional<std::u16string> OptionalString(const void* ref, const char* function) {
