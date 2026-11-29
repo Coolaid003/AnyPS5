@@ -2,6 +2,8 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PIPELINECACHE_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +19,7 @@ namespace AgcDriver::Graphics {
 class PipelineCache {
 public:
     static constexpr int SaveIntervalSeconds = 10;
+    static constexpr int SkippedSaveRetryMilliseconds = 100;
 
     PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
     ~PipelineCache();
@@ -27,6 +30,10 @@ public:
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
     void SaveNow();
     void SaveUnlessBusy();
+    void NoteComputeCreate(std::chrono::steady_clock::duration elapsed);
+    bool BackgroundCheckpointActive();
+    void WaitForBackgroundCheckpoint();
+    void SetForegroundPrebuildPending(bool pending);
 
     friend struct PipelineCacheTestAccess;
 
@@ -51,6 +58,8 @@ private:
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
+    void saveSnapshot(bool final, bool waitForPipelines, bool retried, bool& busy);
+    void armCheckpointLocked();
     void run();
 
     Context context;
@@ -64,7 +73,12 @@ private:
     std::optional<FileHeader> settledFile;
     std::mutex mutex;
     std::condition_variable wake;
+    unsigned busyAttempts = 0;
+    bool foregroundPrebuildPending = false;
+    std::chrono::steady_clock::duration pendingComputeTime{};
+    std::chrono::steady_clock::time_point checkpointUntil{};
     bool stopping = false;
+    std::atomic<bool> skippedSave{false};
     std::thread saver;
 };
 
