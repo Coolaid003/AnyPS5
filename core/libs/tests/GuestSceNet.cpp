@@ -721,6 +721,25 @@ static void CheckInitParam() {
     Require(sceNetInit_nid_postfix() == 0);
 }
 
+static void CheckSendNeverConnected() {
+    const int fresh = sceNetSocket("never-connected", 2, 1, 6);
+    const int listener = sceNetSocket("never-connected-listener", 2, 1, 6);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(fresh >= 0 && listener >= 0);
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 4) == 0);
+    bool refused = true;
+    for (const int descriptor : {fresh, listener}) {
+        char byte = 'x';
+        NetIovec out[] = {{&byte, 1}};
+        NetMsghdr message{nullptr, 0, out, 1, nullptr, 0, 0};
+        refused = refused && Failed(sceNetSend(descriptor, "x", 1, 0), 57);
+        refused = refused && Failed(sceNetSendto(descriptor, "x", 1, 0, nullptr, 0), 57);
+        refused = refused && Failed(sceNetSendmsg(descriptor, &message, 0), 57);
+    }
+    for (const int descriptor : {fresh, listener}) Require(sceNetSocketClose(descriptor) == 0);
+    Require(refused);
+}
+
 static void CheckIfFlags() {
     std::uint32_t flags = 0x5a5a5a5a;
     Require(sceNetConfigGetIfFlags(0, &flags) == 0);
@@ -2264,6 +2283,87 @@ static void CheckEpollClosedStream() {
     Require(sceNetSocketClose(accepted) == 0 && sceNetSocketClose(listener) == 0);
 }
 
+#ifdef __linux__
+static std::atomic<std::int64_t> sendWhileConnectStarts{0};
+static std::atomic<int> connectWhileConnectStarts{0};
+
+static void SendWhileConnectStarts(int socket) {
+    GuestSceNetTest::SetConnectStartForTests_nid_no_patch(nullptr);
+    sendWhileConnectStarts = sceNetSend(socket, "x", 1, 0);
+    const std::array<std::uint8_t, 16> multicast{16, 2, 0x1f, 0x90, 224, 0, 0, 1};
+    connectWhileConnectStarts = sceNetConnect(socket, multicast.data(), multicast.size());
+}
+
+static std::array<std::uint8_t, 16> reconnectWhileSendPolls{};
+static std::atomic<int> refusedReconnect{0};
+static std::atomic<int> pendingReconnect{0};
+static std::atomic<int> pendingReconnectError{0};
+
+static void ConnectAgainWhileSendPolls(int socket) {
+    GuestSceNetTest::SetSendPolledForTests_nid_no_patch(nullptr);
+    refusedReconnect = sceNetConnect(socket, reconnectWhileSendPolls.data(), reconnectWhileSendPolls.size());
+    pendingReconnect = sceNetConnect(socket, reconnectWhileSendPolls.data(), reconnectWhileSendPolls.size());
+    pendingReconnectError = *sceNetErrnoLoc();
+}
+
+static void CheckSendDuringConnect() {
+    const int listener = socket_nid_postfix(2, 1, 0);
+    Require(listener >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 0) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    const int on = 1;
+    std::vector<int> clients;
+    int pending = -1;
+    for (int attempt = 0; attempt < 8 && pending < 0; ++attempt) {
+        const int client = sceNetSocket("pending-connect", 2, 1, 6);
+        Require(client >= 0 && sceNetSetsockopt(client, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+        clients.push_back(client);
+        sendWhileConnectStarts = 0;
+        connectWhileConnectStarts = 0;
+        GuestSceNetTest::SetConnectStartForTests_nid_no_patch(SendWhileConnectStarts);
+        const int connected = sceNetConnect(client, address.data(), address.size());
+        const int connectError = *sceNetErrnoLoc();
+        GuestSceNetTest::SetConnectStartForTests_nid_no_patch(nullptr);
+        Require(sendWhileConnectStarts == static_cast<int>(0x80410100u | 57));
+        Require(connectWhileConnectStarts < 0);
+        if (connected == 0) continue;
+        Require(connectError == 36);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::array<std::uint8_t, 16> peer{};
+        std::uint32_t peerSize = peer.size();
+        if (sceNetGetpeername(client, peer.data(), &peerSize) != 0) pending = client;
+    }
+    Require(pending >= 0);
+    Require(Failed(sceNetSend(pending, "x", 1, 0), 57));
+    Require(Failed(sceNetSendto(pending, "x", 1, 0, nullptr, 0), 57));
+    char byte = 'x';
+    NetIovec out[] = {{&byte, 1}};
+    NetMsghdr message{nullptr, 0, out, 1, nullptr, 0, 0};
+    Require(Failed(sceNetSendmsg(pending, &message, 0), 57));
+    const int closed = socket_nid_postfix(2, 1, 0);
+    std::array<std::uint8_t, 16> closedAddress{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(closed >= 0 && bind_nid_postfix(closed, closedAddress.data(), closedAddress.size()) == 0);
+    size = closedAddress.size();
+    Require(getsockname_nid_postfix(closed, closedAddress.data(), &size) == 0);
+    const int stale = sceNetSocket("stale-send", 2, 1, 6);
+    Require(stale >= 0 && sceNetSetsockopt(stale, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+    Require(Failed(sceNetConnect(stale, closedAddress.data(), closedAddress.size()), 36));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    reconnectWhileSendPolls = address;
+    GuestSceNetTest::SetSendPolledForTests_nid_no_patch(ConnectAgainWhileSendPolls);
+    const auto staleSend = sceNetSend(stale, "x", 1, 0);
+    GuestSceNetTest::SetSendPolledForTests_nid_no_patch(nullptr);
+    Require(refusedReconnect < 0 && pendingReconnect < 0 && pendingReconnectError == 36);
+    Require(Failed(staleSend, 57));
+    Require(Failed(sceNetSend(stale, "x", 1, 0), 57));
+    Require(sceNetSocketClose(stale) == 0 && close_nid_postfix(closed) == 0);
+    for (const int client : clients) Require(sceNetSocketClose(client) == 0);
+    Require(close_nid_postfix(listener) == 0);
+}
+#endif
+
 static void CheckTcpNoDelay() {
     const int stream = sceNetSocket("tcp-nodelay", 2, 1, 6);
     const int datagram = sceNetSocket("tcp-nodelay-udp", 2, 2, 17);
@@ -3296,9 +3396,13 @@ int main(int argc, char** argv) {
     CheckEmptyEpoll();
     CheckResolverEpoll();
     CheckIfFlags();
+    CheckSendNeverConnected();
     CheckRejectedArguments();
     CheckDontWait();
     CheckNoSignal();
+#ifdef __linux__
+    CheckSendDuringConnect();
+#endif
     CheckAddressText(2, "127.0.0.1");
     CheckAddressText(2, "255.255.255.255");
     CheckAddressText(28, "::1");
