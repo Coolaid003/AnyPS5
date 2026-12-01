@@ -1357,9 +1357,8 @@ MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecom
     const auto inputSize = mesh.inputPrimitive == 1 ? 1u : mesh.inputPrimitive == 2 ? 2u : 3u;
     const auto step = mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
     Require(mesh.primitivesPerGroup != 0, "mesh pipeline groups no primitive (zero primitives per group)");
-    const auto maxGroups = context.meshLimits.maxMeshWorkGroupCount[0];
-    const auto layerStride = std::min(maxGroups, ShaderRecompiler::MeshLayerStrideLimit);
-    return {indexCount, inputSize, step, mesh.primitivesPerGroup, maxGroups, context.meshLimits.maxMeshWorkGroupCount[1], context.meshLimits.maxMeshWorkGroupTotalCount, 0u, context.meshLimits.maxMeshWorkGroupCount[2], layerStride};
+    const auto layerStride = std::min(context.meshLimits.maxMeshWorkGroupCount[0], ShaderRecompiler::MeshLayerStrideLimit);
+    return {indexCount, inputSize, step, mesh.primitivesPerGroup, layerStride, context.meshLimits.maxMeshWorkGroupCount[1], context.meshLimits.maxMeshWorkGroupTotalCount, 0u, context.meshLimits.maxMeshWorkGroupCount[2], layerStride};
 }
 
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& draw) {
@@ -2821,6 +2820,7 @@ std::shared_ptr<Buffer> recordMeshArguments(const Context& context, VkCommandBuf
     const auto* args = indirect.args;
     auto rules = MeshArgumentRulesFor(context, *state.stages.mesh, draw);
     if (state.tessellationCapture != nullptr) {
+        rules.maxGroups = context.meshLimits.maxMeshWorkGroupCount[0];
         rules.maxLayers = 1u;
         rules.layerStride = 0u;
     }

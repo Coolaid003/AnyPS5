@@ -14167,7 +14167,8 @@ void meshArgumentTests() {
     context.meshLimits.maxMeshWorkGroupTotalCount = 4194304u;
     Require(same(ResolveMeshArguments(record(70000, 1, 0), rules(points, 70000)), {65535, 1, 2, 70000, 0}), "indirect groups past 65535 fold across two layers");
     context.meshLimits.maxMeshWorkGroupCount[0] = 4194304u;
-    Require(same(ResolveMeshArguments(record(70000, 1, 0), rules(points, 70000)), {70000, 1, 1, 70000, 0}), "indirect groups within a wider X limit stay in one layer");
+    Require(same(ResolveMeshArguments(record(65535, 1, 0), rules(points, 65535)), {65535, 1, 1, 65535, 0}), "indirect groups at MeshLayerStrideLimit stay in one layer");
+    Require(same(ResolveMeshArguments(record(70000, 1, 0), rules(points, 70000)), {65535, 1, 2, 70000, 0}), "indirect groups past MeshLayerStrideLimit fold across layers even when X limit is wider");
 }
 
 void meshLimitTests() {
