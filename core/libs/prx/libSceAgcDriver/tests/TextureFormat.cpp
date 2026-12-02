@@ -1,5 +1,7 @@
 #include "GraphicsTests.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
@@ -304,6 +306,84 @@ void singleDccKeysTests() {
     Require(read(56) == DccKeys::Uncompressed, "comp-to-single keys mixed with uncompressed ones must read as stored");
 }
 
+void htileDepthSampleKeysTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = 22;
+    resource.dccAddress = address;
+    DccKeyProof proofSlot;
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    };
+    const auto sample = [&](std::uint32_t word, bool filled) {
+        std::fill(words.begin(), words.end(), word);
+        if (filled) NoteHtileDepthClear(address, bytes);
+        const auto keys = TextureClearKeys(resource, extent.width * extent.height * 4u);
+        forget();
+        return keys;
+    };
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "an HTILE fill to the clear depth 1.0 (stencil in HTILE) must sample as 1.0");
+    Require(sample(0xfffffff0u, true) == DccKeys::Clear1111, "an HTILE fill to the clear depth 1.0 (depth only) must sample as 1.0");
+    Require(sample(0u, true) == DccKeys::Clear0000, "an HTILE fill to the clear depth 0.0 must sample as 0.0");
+    Require(sample(0xfffc000fu, true) == DccKeys::Uncompressed, "an expanded HTILE word means the depth plane holds its texels: read as stored");
+    Require(sample(0xfffc0000u, false) == DccKeys::Uncompressed, "HTILE words nothing filled are not read as a clear");
+    std::fill(words.begin(), words.end(), 0xfffc0000u);
+    words[words.size() / 2] = 0xfffc000fu;
+    NoteHtileDepthClear(address, bytes);
+    Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "one expanded tile among cleared ones must read the texels as stored");
+    forget();
+    // Each layout must prove the whole range: two layouts split across it prove nothing.
+    std::fill(words.begin(), words.begin() + words.size() / 2, 0xfffffff0u);
+    std::fill(words.begin() + words.size() / 2, words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "HTILE words of two layouts must not prove a clear");
+    Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Uncompressed, "a proved lookup of HTILE words of two layouts must read the texels as stored");
+    forget();
+    // A layered texture is read as stored: only layer 0's HTILE is looked at.
+    resource.dimension = TextureDimension::k2DArray;
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 0u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer array texture over an HTILE fill must sample as the clear depth");
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered texture over an HTILE fill must be read as stored");
+    resource.baseArray = 2u;
+    resource.depthOrLastArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer view of a later layer over an HTILE fill must be read as stored");
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 3u;
+    resource.dimension = TextureDimension::kCube;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a cube texture over an HTILE fill must be read as stored");
+    {
+        alignas(64) std::array<std::uint8_t, 1024> clearKeys{};
+        clearKeys.fill(0xc0);
+        auto uncovered = resource;
+        uncovered.dccAddress = reinterpret_cast<std::uint64_t>(clearKeys.data());
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered cube texture with clear DCC keys must read as its clear value");
+        uncovered.dimension = TextureDimension::k2DArray;
+        uncovered.depthOrLastArray = 3u;
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered layered texture with clear DCC keys must read as its clear value");
+    }
+    resource.dimension = TextureDimension::k2D;
+    resource.depthOrLastArray = 0u;
+    resource.mipCount = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multi-level texture over an HTILE fill must not be proved clear");
+    resource.mipCount = 1u;
+    resource.lastLevel = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a view exposing several levels over an HTILE fill must not be proved clear");
+    resource.lastLevel = 0u;
+    // The proved lookup answers from the one scan.
+    std::fill(words.begin(), words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Clear1111, "a proved lookup over an HTILE fill must give the clear depth");
+    forget();
+}
+
 void packedFloatDccClearTests() {
     for (const bool alphaOnMsb : {false, true}) {
         for (const auto keys : {DccKeys::Clear0000, DccKeys::Clear0001, DccKeys::Clear1110, DccKeys::Clear1111}) {
@@ -460,6 +540,7 @@ void RunTextureFormatTests() {
     for (const std::uint32_t format : {1u, 2u, 5u, 6u, 14u, 15u, 18u, 19u, 56u, 57u, 60u, 61u, 128u, 130u, 169u, 171u, 173u, 181u}) Require(!IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must not sample the same through FORCE_DEGAMMA");
     convertedDccClearTests();
     singleDccKeysTests();
+    htileDepthSampleKeysTests();
     packedFloatDccClearTests();
     fillContractTests();
     gcnBufferFormatTests();
