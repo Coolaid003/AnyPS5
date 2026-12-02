@@ -731,6 +731,14 @@ void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t byt
     noteAccess(reinterpret_cast<const void*>(address), bytes);
 }
 
+bool GuestArenaSharedWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().NoticeArmed(address, bytes);
+}
+
+void GuestArenaSetSharedWriteNotice_nid_no_patch(void (*notice)(std::uintptr_t begin, std::uintptr_t end)) {
+    WindowsMappings::Get().SetWriteNotice(notice);
+}
+
 bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address) {
     return WindowsMappings::Get().HandleWrite(address);
 }
@@ -1084,6 +1092,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 
 #ifdef _WIN32
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
+    GuestWriteWatch::GuestWriteWatchOpenWriteTraps_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
     return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
 }
 
